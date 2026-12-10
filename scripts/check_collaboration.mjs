@@ -115,6 +115,12 @@ for (const required of ["ODX26-WS-07", "'draft'", "'publish'", "on conflict (eve
 }
 if (/\b(update|delete|alter|grant|revoke)\b/i.test(socialMigration)) fail("Social workflow migration must not alter existing records or permissions.");
 
+const cpuFixMigration = read("supabase/migrations/20261210054409_fix_collaboration_conflict_infinite_transaction_retry.sql");
+for (const required of ["PT409", "COLLAB_CONFLICT", "public.update_stage_overlay", "public.update_workstream_overlay", "pg_get_functiondef"]) {
+  if (!cpuFixMigration.includes(required)) fail(`CPU fix migration is missing ${required}.`);
+}
+if (!collaboration.includes('error.code === "PT409"')) fail("Conflict handling does not recognize PT409.");
+
 const canonicalStatuses = new Set(["Planning", "In Progress", "Under Review", "Completed", "Blocked"]);
 for (const file of ["data/OCTS_2026.js", "data/ODX_2026.js", "data/ICCAD_2026.js"]) {
   const dataContext = { window: {} };
