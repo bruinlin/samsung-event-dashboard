@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-10 | Collaboration reliability hotfix
+
+- Record the production database migration for application-level version conflicts (`PT409`/HTTP 409), preventing PostgREST serialization retry loops while preserving stale-write protection and access rules.
+- Enforce one Realtime subscription per active event, detach listeners before closing, cancel stale callbacks and pending timers, and use bounded exponential reconnect backoff with jitter.
+- Require successful join and heartbeat acknowledgements; reload missed changes on reconnect. Preserve REST editing, public browsing and existing event data.
+- Add deterministic Realtime lifecycle and conflict regression coverage; refresh the collaboration script cache key.
+
 ## 2026-11-21 | Annual event overview
 
 - Added a 2026 Event Overview with seven source-checked event cards, linking to the three existing event dashboards. Kept direct event routes and the default landing event unchanged.
