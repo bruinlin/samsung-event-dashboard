@@ -56,7 +56,7 @@ const fetch = async () => {
 };
 const math = Object.create(Math); math.random = () => 0.5;
 const load = new Function("window", "document", "localStorage", "console", "WebSocket", "fetch", "Math",
-  source.replace(anchor, "__test: { applyPublicUpdates, effectiveRole, progressForSave, state, stopRealtime }"));
+  source.replace(anchor, "__test: { applyPublicUpdates, effectiveRole, progressForSave, state, stopRealtime, saveSession }"));
 load(window, { getElementById: () => null }, { getItem: () => null, setItem() {}, removeItem() {} },
   { warn() {} }, Socket, fetch, math);
 const c = window.DashboardCollab, st = c.__test.state;
@@ -106,6 +106,12 @@ st.session = session(); st.session.expires_at = 1; delayedRefresh = true;
 const pending = c.subscribe("A"); await flush(); check(typeof deferredResolve === "function", "Auth refresh not pending");
 await c.subscribe(""); deferredResolve(); await pending; await flush();
 check(Socket.sockets.length === 9 && timers.size === 0, "Late auth refresh reopened a stale subscription");
+st.session = session(); st.session.expires_at = 1; deferredResolve = null;
+const signingOut = c.subscribe("A"); await flush();
+check(typeof deferredResolve === "function", "Sign-out refresh not pending");
+c.__test.saveSession(null); deferredResolve(); await signingOut; await flush();
+check(st.session === null && Socket.sockets.length === 9 && timers.size === 0,
+  "Late refresh resurrected a signed-out session");
 delayedRefresh = false; st.session = session();
 await c.subscribe("A"); const stuck = last(); await tick(15000);
 check(stuck.readyState === 3, "Unacknowledged connection not timed out");
