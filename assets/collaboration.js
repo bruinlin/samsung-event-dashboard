@@ -33,7 +33,8 @@
     realtimeHeartbeat: null,
     editContext: null,
     editOpening: false,
-    accessRefreshPromise: null
+    accessRefreshPromise: null,
+    sessionRefresh: null
   };
 
   const byId = (id) => document.getElementById(id);
@@ -145,13 +146,24 @@
     if (!state.session?.refresh_token) throw new Error("Please sign in first.");
     const expiresAt = Number(state.session.expires_at || 0) * 1000;
     if (expiresAt && expiresAt - Date.now() > 60000) return state.session;
-    const refreshed = await request("/auth/v1/token?grant_type=refresh_token", {
-      method: "POST",
-      body: JSON.stringify({ refresh_token: state.session.refresh_token })
-    }, false);
-    const session = normalizeSession(refreshed);
-    saveSession(session);
-    return session;
+    const previous = state.session;
+    if (state.sessionRefresh?.session === previous) return state.sessionRefresh.promise;
+    const refresh = { session: previous, promise: null };
+    refresh.promise = (async () => {
+      const refreshed = await request("/auth/v1/token?grant_type=refresh_token", {
+        method: "POST",
+        body: JSON.stringify({ refresh_token: previous.refresh_token })
+      }, false);
+      // A late response must not resurrect a signed-out or replaced session.
+      if (state.session !== previous) throw new Error("Session changed during refresh.");
+      const session = normalizeSession(refreshed);
+      saveSession(session);
+      return session;
+    })().finally(() => {
+      if (state.sessionRefresh === refresh) state.sessionRefresh = null;
+    });
+    state.sessionRefresh = refresh;
+    return refresh.promise;
   }
 
   function normalizeSession(payload) {
