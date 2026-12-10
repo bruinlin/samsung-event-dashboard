@@ -22,7 +22,14 @@
     hooks: {},
     pendingAction: null,
     realtime: null,
-    realtimeTimer: null,
+    realtimeGeneration: 0,
+    realtimeEventId: "",
+    realtimeConnecting: false,
+    realtimeAttempts: 0,
+    realtimeCleanup: null,
+    realtimeReconnectTimer: null,
+    realtimeRefreshTimer: null,
+    realtimeConnectTimer: null,
     realtimeHeartbeat: null,
     editContext: null,
     editOpening: false,
@@ -80,7 +87,10 @@
   function saveSession(session) {
     state.session = session || null;
     if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
-    else localStorage.removeItem(SESSION_KEY);
+    else {
+      localStorage.removeItem(SESSION_KEY);
+      stopRealtime();
+    }
   }
 
   function restoreSession() {
@@ -200,6 +210,7 @@
     }
     renderAccess();
     refreshAccessUi();
+    if (state.activeEventId) subscribe(state.activeEventId);
     return state.access;
   }
 
@@ -643,7 +654,7 @@
       if (typeof state.hooks.reloadCurrentEvent === "function") await state.hooks.reloadCurrentEvent();
       notify("保存成功，页面已更新。");
     } catch (error) {
-      const conflict = error.code === "40001" || /COLLAB_CONFLICT|conflict/i.test(error.message);
+      const conflict = error.code === "PT409" || error.code === "40001" || /COLLAB_CONFLICT|conflict/i.test(error.message);
       errorBox.textContent = conflict
         ? "数据已被其他用户修改。请关闭窗口、刷新后重新确认。"
         : `保存失败：${error.message}`;
@@ -713,40 +724,126 @@
     return requestDocumentAccess(eventId, documentRecord, "download", trigger);
   }
 
-  function stopRealtime() {
-    if (state.realtimeHeartbeat) window.clearInterval(state.realtimeHeartbeat);
-    if (state.realtimeTimer) window.clearTimeout(state.realtimeTimer);
-    state.realtimeHeartbeat = null;
-    state.realtimeTimer = null;
-    if (state.realtime) {
-      state.realtime.onclose = null;
-      state.realtime.close();
-    }
-    state.realtime = null;
+  // Realtime has one logical owner per active event. Generation guards also
+  // invalidate callbacks from sockets and auth refreshes that finish late.
+  function realtimeAllowed(eventId) {
+    return Boolean(eventId && configured && config.enableRealtime !== false &&
+      state.session?.access_token && canDownload(eventId));
   }
 
-  function scheduleRealtimeRefresh() {
-    window.clearTimeout(state.realtimeTimer);
-    state.realtimeTimer = window.setTimeout(() => {
-      if (typeof state.hooks.reloadCurrentEvent === "function") state.hooks.reloadCurrentEvent();
+  function currentRealtime(eventId, generation) {
+    return generation === state.realtimeGeneration &&
+      eventId === state.activeEventId && eventId === state.realtimeEventId &&
+      realtimeAllowed(eventId);
+  }
+
+  function clearRealtimeTimeout(key) {
+    if (state[key] !== null) window.clearTimeout(state[key]);
+    state[key] = null;
+  }
+
+  function closeRealtimeSocket() {
+    clearRealtimeTimeout("realtimeRefreshTimer");
+    clearRealtimeTimeout("realtimeConnectTimer");
+    if (state.realtimeHeartbeat !== null) window.clearInterval(state.realtimeHeartbeat);
+    state.realtimeHeartbeat = null;
+    const socket = state.realtime;
+    state.realtime = null;
+    state.realtimeCleanup?.();
+    state.realtimeCleanup = null;
+    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+      socket.close();
+    }
+  }
+
+  function stopRealtime() {
+    state.realtimeGeneration++;
+    state.realtimeEventId = "";
+    state.realtimeConnecting = false;
+    state.realtimeAttempts = 0;
+    clearRealtimeTimeout("realtimeReconnectTimer");
+    closeRealtimeSocket();
+  }
+
+  function scheduleRealtimeRefresh(eventId, generation, socket) {
+    clearRealtimeTimeout("realtimeRefreshTimer");
+    state.realtimeRefreshTimer = window.setTimeout(() => {
+      state.realtimeRefreshTimer = null;
+      if (!currentRealtime(eventId, generation) || state.realtime !== socket) return;
+      if (typeof state.hooks.reloadCurrentEvent === "function") {
+        Promise.resolve().then(() => {
+          if (currentRealtime(eventId, generation) && state.realtime === socket) {
+            return state.hooks.reloadCurrentEvent();
+          }
+        }).catch((error) => console.warn("Realtime refresh failed; manual refresh remains available.", error));
+      }
     }, 350);
   }
 
-  async function subscribe(eventId) {
-    stopRealtime();
-    state.activeEventId = eventId;
-    renderAccess();
-    if (!eventId || !configured || config.enableRealtime === false || !state.session?.access_token || !canDownload(eventId)) return;
-    try { await ensureFreshSession(); }
-    catch { return; }
-    if (state.activeEventId !== eventId) return;
+  function scheduleRealtimeReconnect(eventId, generation) {
+    if (!currentRealtime(eventId, generation) || state.realtimeReconnectTimer !== null) return;
+    state.realtimeConnecting = false;
+    // 5, 10, 20, 40, then 60 seconds (bounded jitter to avoid synchronized clients).
+    const delay = Math.min(60000, 5000 * 2 ** Math.min(state.realtimeAttempts, 4));
+    state.realtimeAttempts++;
+    state.realtimeReconnectTimer = window.setTimeout(() => {
+      state.realtimeReconnectTimer = null;
+      if (currentRealtime(eventId, generation)) connectRealtime(eventId, generation);
+    }, Math.round(Math.min(60000, delay * (0.8 + Math.random() * 0.4))));
+  }
+
+  async function connectRealtime(eventId, generation) {
+    if (!currentRealtime(eventId, generation) || state.realtime || state.realtimeConnecting) return;
+    state.realtimeConnecting = true;
+    try {
+      await ensureFreshSession();
+    } catch (error) {
+      if (!currentRealtime(eventId, generation)) return;
+      state.realtimeConnecting = false;
+      if (sessionIsInvalid(error)) {
+        saveSession(null);
+        state.access = { globalRole: "", eventRoles: {} };
+        renderAccess();
+        refreshAccessUi();
+      } else {
+        scheduleRealtimeReconnect(eventId, generation);
+      }
+      return;
+    }
+    if (!currentRealtime(eventId, generation)) {
+      if (generation === state.realtimeGeneration) stopRealtime();
+      return;
+    }
+    state.realtimeConnecting = false;
     const base = String(config.supabaseUrl).replace(/^http/i, "ws").replace(/\/$/, "");
-    const socket = new WebSocket(`${base}/realtime/v1/websocket?apikey=${encodeURIComponent(config.supabasePublishableKey)}&vsn=2.0.0`);
+    let socket;
+    try {
+      socket = new WebSocket(`${base}/realtime/v1/websocket?apikey=${encodeURIComponent(config.supabasePublishableKey)}&vsn=2.0.0`);
+    } catch {
+      scheduleRealtimeReconnect(eventId, generation);
+      return;
+    }
     state.realtime = socket;
     let ref = 1;
+    let joinRef = "";
+    let heartbeatRef = null;
+    let joined = false;
     const topic = `realtime:dashboard-${eventId}`;
-    socket.addEventListener("open", () => {
-      socket.send(JSON.stringify([String(ref), String(ref++), topic, "phx_join", {
+    const isCurrent = () => currentRealtime(eventId, generation) && state.realtime === socket;
+    const fail = () => {
+      if (!isCurrent()) return;
+      closeRealtimeSocket(); // detach first; an intentional close cannot trigger another retry.
+      scheduleRealtimeReconnect(eventId, generation);
+    };
+    const send = (message) => {
+      if (!isCurrent() || socket.readyState !== WebSocket.OPEN) return false;
+      try { socket.send(JSON.stringify(message)); return true; }
+      catch { fail(); return false; }
+    };
+    const onOpen = () => {
+      if (!isCurrent()) return;
+      joinRef = String(ref++);
+      send([joinRef, joinRef, topic, "phx_join", {
         config: {
           broadcast: { ack: false, self: false },
           presence: { enabled: false },
@@ -757,25 +854,65 @@
           private: false
         },
         access_token: state.session.access_token
-      }]));
-      state.realtimeHeartbeat = window.setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify([null, String(ref++), "phoenix", "heartbeat", {}]));
-      }, 25000);
-    });
-    socket.addEventListener("message", (event) => {
-      try {
-        const message = JSON.parse(event.data);
-        if (message?.[3] === "postgres_changes") scheduleRealtimeRefresh();
-      } catch { /* Ignore non-JSON protocol noise. */ }
-    });
-    socket.addEventListener("close", () => {
-      if (state.session && state.activeEventId === eventId) {
-        state.realtimeTimer = window.setTimeout(() => subscribe(eventId), 5000);
+      }]);
+    };
+    const onMessage = (event) => {
+      if (!isCurrent()) return;
+      let message;
+      try { message = JSON.parse(event.data); }
+      catch { return; }
+      if (!Array.isArray(message)) return;
+      const [, replyRef, replyTopic, kind, payload] = message;
+      if (replyTopic === topic && kind === "phx_reply" && String(replyRef) === joinRef) {
+        if (payload?.status !== "ok") { fail(); return; }
+        if (joined) return;
+        joined = true;
+        clearRealtimeTimeout("realtimeConnectTimer");
+        // Catch changes missed during a disconnect, but not on initial page load.
+        if (state.realtimeAttempts > 0) scheduleRealtimeRefresh(eventId, generation, socket);
+        state.realtimeHeartbeat = window.setInterval(() => {
+          if (!isCurrent()) return;
+          if (heartbeatRef !== null) { fail(); return; }
+          heartbeatRef = String(ref++);
+          send([null, heartbeatRef, "phoenix", "heartbeat", {}]);
+        }, 25000);
+      } else if (replyTopic === "phoenix" && kind === "phx_reply" && String(replyRef) === heartbeatRef) {
+        if (payload?.status !== "ok") { fail(); return; }
+        heartbeatRef = null;
+        // Reset backoff only after a joined connection proves responsive.
+        state.realtimeAttempts = 0;
+      } else if (replyTopic === topic && (kind === "phx_error" || kind === "phx_close" ||
+        (kind === "system" && payload?.status === "error"))) {
+        fail();
+      } else if (joined && replyTopic === topic && kind === "postgres_changes") {
+        scheduleRealtimeRefresh(eventId, generation, socket);
       }
-    });
-    socket.addEventListener("error", () => {
+    };
+    const onClose = () => fail();
+    const onError = () => {
+      if (!isCurrent()) return;
       console.warn("Realtime unavailable; REST saves remain available and the channel will reconnect.");
-    });
+      fail();
+    };
+    const handlers = [["open", onOpen], ["message", onMessage], ["close", onClose], ["error", onError]];
+    state.realtimeCleanup = () => handlers.forEach(([name, handler]) => socket.removeEventListener(name, handler));
+    handlers.forEach(([name, handler]) => socket.addEventListener(name, handler));
+    // Covers a socket that never opens or never acknowledges the channel join.
+    state.realtimeConnectTimer = window.setTimeout(() => {
+      state.realtimeConnectTimer = null;
+      fail();
+    }, 15000);
+  }
+
+  async function subscribe(eventId) {
+    state.activeEventId = eventId || "";
+    renderAccess();
+    if (!realtimeAllowed(eventId)) { stopRealtime(); return; }
+    if (state.realtimeEventId === eventId &&
+        (state.realtime || state.realtimeConnecting || state.realtimeReconnectTimer !== null)) return;
+    stopRealtime();
+    state.realtimeEventId = eventId;
+    await connectRealtime(eventId, state.realtimeGeneration);
   }
 
   function bindUi() {
@@ -892,7 +1029,12 @@
     requestDownload,
     requestDocumentAccess,
     refreshAccess,
-    setActiveEvent: (eventId) => { state.activeEventId = eventId || ""; renderAccess(); },
+    setActiveEvent: (eventId) => {
+      const next = eventId || "";
+      if (next !== state.activeEventId) stopRealtime();
+      state.activeEventId = next;
+      renderAccess();
+    },
     subscribe,
     effectiveRole,
     canEdit,
