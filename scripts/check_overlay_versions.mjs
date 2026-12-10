@@ -40,7 +40,7 @@ const context = vm.createContext({
     if (!conflict) serverVersion++;
     return {
       ok: !conflict, status: conflict ? 409 : 200,
-      text: async () => JSON.stringify(conflict ? { code: "40001", message: "COLLAB_CONFLICT" } : {})
+      text: async () => JSON.stringify(conflict ? { code: "PT409", message: "COLLAB_CONFLICT" } : {})
     };
   }
 });
