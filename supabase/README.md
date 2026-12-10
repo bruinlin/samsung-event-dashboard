@@ -4,7 +4,7 @@ This folder enables the optional multi-user layer without replacing the public s
 
 ## 1. Database and browser configuration
 
-1. Run `migrations/001_collaboration_v1.sql`, followed by `migrations/002_public_dashboard_overlay_v1.sql`, `migrations/003_collaboration_v1_6_status_and_notes.sql`, `migrations/004_progress_and_private_documents.sql`, `migrations/005_odx_process_only.sql`, and `migrations/006_social_workflow_stages.sql`.
+1. Run `migrations/001_collaboration_v1.sql`, followed by `migrations/002_public_dashboard_overlay_v1.sql`, `migrations/003_collaboration_v1_6_status_and_notes.sql`, `migrations/004_progress_and_private_documents.sql`, `migrations/005_odx_process_only.sql`, `migrations/006_social_workflow_stages.sql`, and `migrations/20261210054409_fix_collaboration_conflict_infinite_transaction_retry.sql`. For an existing production project, check its migration history and apply only missing migrations; the conflict fix was applied on 2026-12-10 and does not need to be applied again.
 2. Run `seed_dashboard.sql` only when the database is not already seeded.
 3. Confirm that the `event-files` bucket remains **Private**.
 4. Keep the tracked browser `config.js` limited to the Supabase Project URL, Publishable Key and other browser-safe settings.
@@ -61,6 +61,8 @@ Preview is a working or review version. Final is an approved or archive version.
 `config.js` is tracked so branch-based GitHub Pages receives it without a build step. It contains only the Project URL, Publishable Key and browser-safe settings. The Publishable Key is not a server secret, but RLS must be active before it is exposed. Never deploy a service-role key, Secret Key, database password, access token or refresh token.
 
 ## 6. Acceptance checks
+
+Run `node scripts/check_realtime_lifecycle.mjs`, `node scripts/check_overlay_versions.mjs`, and `node scripts/check_collaboration.mjs` for regression checks. Application version conflicts return HTTP 409 (`PT409`), never SQLSTATE `40001`. Realtime uses one active socket per page, separate timers, bounded exponential backoff with jitter, join/heartbeat timeouts, and a refresh after reconnect. Public access and role rules are unchanged.
 
 - Guest can open static activity data and the public collaboration Overlay, but cannot query direct collaboration tables, member data, private document mappings or Private Storage.
 - Wrong credentials fail sign-in without creating a session.
